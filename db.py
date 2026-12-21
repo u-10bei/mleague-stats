@@ -97,6 +97,7 @@ def show_sidebar_navigation():
     st.sidebar.page_link("pages/7_player_season_ranking.py", label="📊 年度別ランキング")
     st.sidebar.page_link("pages/8_player_cumulative_ranking.py", label="🏆 累積ランキング")
     st.sidebar.page_link("pages/13_player_game_analysis.py", label="📈 半荘別分析")
+    st.sidebar.page_link("pages/21_matchup.py", label="⚔️ 対戦スコア")
     st.sidebar.markdown("---")
     st.sidebar.page_link("pages/14_statistical_analysis.py", label="📈 統計分析")
     st.sidebar.page_link("pages/16_streak_records.py", label="🔥 連続記録")
@@ -563,6 +564,133 @@ def get_player_all_stats():
     """, conn)
     conn.close()
     return df
+
+
+# ========== 対戦スコア ==========
+#
+# 選んだ選手どうしの 1 対 1 の成績。4 人なら 6 組を数える。
+#
+# 「同じ 4 人が卓を囲んだ対局」で数えると、ほとんどの組み合わせが 1 回きり
+# (2,078 組中 2,027 組。最多でも 3 回) で比べようがない。そこで 2 人ずつに
+# ほどき、その 2 人が同卓した対局をすべて数える。残り 2 人は誰でもよい。
+#
+# 中身は半荘別分析の「直対」と同じ定義に揃えている。
+#
+#   勝ち / 負け / 分け  同じ半荘で相手より上の着順か。konoui は同点を
+#                       同順位で持つ (23 卓) ので、そのときは分け。
+#   pt差              自分の pt − 相手の pt を足し上げたもの
+
+
+def _scope_filter(season, stages, alias):
+    """期間とステージの絞り込みを WHERE 句の断片とパラメータにする。"""
+    sql, params = "", []
+    if season is not None:
+        sql += f" AND {alias}.season = ?"
+        params.append(int(season))
+    if stages:
+        sql += f" AND {alias}.stage IN ({','.join('?' * len(stages))})"
+        params.extend(stages)
+    return sql, params
+
+
+def get_head_to_head(player_ids, season=None, stages=None, conn=None):
+    """選手どうしの 1 対 1 の成績を、向き付きの組ごとに返す。
+
+    (A, B) と (B, A) の両方の行を返す。片方の勝ちはもう片方の負け、
+    pt差は符号違いなので、表にするときにどちらの向きでも引ける。
+    同卓したことのない組は行を持たない。
+
+    player_ids : 対象の選手 ID (2 人以上)
+    season     : 絞り込むシーズン。None なら全期間
+    stages     : 絞り込むステージ ('regular' / 'semifinal' / 'final')。None なら全部
+    """
+    ids = [int(i) for i in player_ids]
+    if len(ids) < 2:
+        return pd.DataFrame(columns=[
+            "player_id", "opponent_id", "games", "wins", "losses", "draws",
+            "total_diff", "avg_diff"])
+    marks = ",".join("?" * len(ids))
+    scope_sql, scope_params = _scope_filter(season, stages, "a")
+
+    own = conn is None
+    conn = conn or get_connection(readonly_local=True)
+    try:
+        df = pd.read_sql_query(f"""
+            SELECT a.player_id                          AS player_id,
+                   b.player_id                          AS opponent_id,
+                   COUNT(*)                             AS games,
+                   SUM(a.rank < b.rank)                 AS wins,
+                   SUM(a.rank > b.rank)                 AS losses,
+                   SUM(a.rank = b.rank)                 AS draws,
+                   SUM(a.points - b.points)             AS total_diff,
+                   AVG(a.points - b.points)             AS avg_diff
+            FROM game_results a
+            JOIN game_results b
+              ON b.game_id = a.game_id AND b.player_id <> a.player_id
+            WHERE a.player_id IN ({marks})
+              AND b.player_id IN ({marks})
+              {scope_sql}
+            GROUP BY a.player_id, b.player_id
+        """, conn, params=[*ids, *ids, *scope_params])
+    finally:
+        if own:
+            conn.close()
+    return df
+
+
+def get_common_games(player_ids, season=None, stages=None, conn=None):
+    """選んだ選手が全員そろって同卓した対局を、1 人 1 行で返す。
+
+    4 人を選んだときは「その 4 人だけの卓」になる。めったにない
+    (同じ 4 人の卓は最多でも 3 回) ので、6 組の 1 対 1 の補足として見せる。
+    """
+    ids = [int(i) for i in player_ids]
+    if not ids:
+        return pd.DataFrame()
+    marks = ",".join("?" * len(ids))
+    scope_sql, scope_params = _scope_filter(season, stages, "gr")
+
+    own = conn is None
+    conn = conn or get_connection(readonly_local=True)
+    try:
+        df = pd.read_sql_query(f"""
+            SELECT gr.game_id, gr.season, gr.stage, gr.game_date,
+                   gr.game_number, gr.player_id, gr.seat_name,
+                   gr.rank, gr.points
+            FROM game_results gr
+            WHERE gr.game_id IN (
+                SELECT game_id FROM game_results
+                WHERE player_id IN ({marks})
+                GROUP BY game_id
+                HAVING COUNT(DISTINCT player_id) = ?
+            )
+              AND gr.player_id IN ({marks})
+              {scope_sql}
+            ORDER BY gr.game_date, gr.game_number, gr.rank
+        """, conn, params=[*ids, len(ids), *ids, *scope_params])
+    finally:
+        if own:
+            conn.close()
+    return df
+
+
+def get_latest_table_player_ids(conn=None):
+    """最新の対局で卓を囲んだ 4 人の選手 ID を返す。対戦スコアの初期値に使う。"""
+    own = conn is None
+    conn = conn or get_connection(readonly_local=True)
+    try:
+        rows = conn.execute("""
+            SELECT player_id FROM game_results
+            WHERE game_id = (
+                SELECT game_id FROM game_results
+                ORDER BY game_date DESC, game_number DESC LIMIT 1)
+            ORDER BY CASE seat_name
+                WHEN '東' THEN 1 WHEN '南' THEN 2 WHEN '西' THEN 3 ELSE 4 END
+        """).fetchall()
+    finally:
+        if own:
+            conn.close()
+    return [r[0] for r in rows]
 
 
 # ========== レーティング ==========
