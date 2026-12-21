@@ -593,29 +593,17 @@ def _scope_filter(season, stages, alias):
     return sql, params
 
 
-def get_head_to_head(player_ids, season=None, stages=None, conn=None):
-    """選手どうしの 1 対 1 の成績を、向き付きの組ごとに返す。
+H2H_COLUMNS = ["player_id", "opponent_id", "games", "wins", "losses", "draws",
+               "total_diff", "avg_diff"]
 
-    (A, B) と (B, A) の両方の行を返す。片方の勝ちはもう片方の負け、
-    pt差は符号違いなので、表にするときにどちらの向きでも引ける。
-    同卓したことのない組は行を持たない。
 
-    player_ids : 対象の選手 ID (2 人以上)
-    season     : 絞り込むシーズン。None なら全期間
-    stages     : 絞り込むステージ ('regular' / 'semifinal' / 'final')。None なら全部
-    """
-    ids = [int(i) for i in player_ids]
-    if len(ids) < 2:
-        return pd.DataFrame(columns=[
-            "player_id", "opponent_id", "games", "wins", "losses", "draws",
-            "total_diff", "avg_diff"])
-    marks = ",".join("?" * len(ids))
+def _head_to_head(where_sql, params, season, stages, conn):
+    """直対の集計本体。a が自分、b が相手。where_sql で対象を絞る。"""
     scope_sql, scope_params = _scope_filter(season, stages, "a")
-
     own = conn is None
     conn = conn or get_connection(readonly_local=True)
     try:
-        df = pd.read_sql_query(f"""
+        return pd.read_sql_query(f"""
             SELECT a.player_id                          AS player_id,
                    b.player_id                          AS opponent_id,
                    COUNT(*)                             AS games,
@@ -627,15 +615,131 @@ def get_head_to_head(player_ids, season=None, stages=None, conn=None):
             FROM game_results a
             JOIN game_results b
               ON b.game_id = a.game_id AND b.player_id <> a.player_id
-            WHERE a.player_id IN ({marks})
-              AND b.player_id IN ({marks})
+            WHERE {where_sql}
               {scope_sql}
             GROUP BY a.player_id, b.player_id
-        """, conn, params=[*ids, *ids, *scope_params])
+        """, conn, params=[*params, *scope_params])
     finally:
         if own:
             conn.close()
-    return df
+
+
+def get_head_to_head(player_ids, season=None, stages=None, conn=None):
+    """選手どうしの 1 対 1 の成績を、向き付きの組ごとに返す。
+
+    (A, B) と (B, A) の両方の行を返す。片方の勝ちはもう片方の負け、
+    pt差は符号違いなので、表にするときにどちらの向きでも引ける。
+    同卓したことのない組は行を持たない。
+
+    勝ち負けは同じ半荘でどちらが上の着順だったか、pt差は自分 − 相手。
+
+    player_ids : 対象の選手 ID (2 人以上)
+    season     : 絞り込むシーズン。None なら全期間
+    stages     : 絞り込むステージ ('regular' / 'semifinal' / 'final')。None なら全部
+    """
+    ids = [int(i) for i in player_ids]
+    if len(ids) < 2:
+        return pd.DataFrame(columns=H2H_COLUMNS)
+    marks = ",".join("?" * len(ids))
+    return _head_to_head(
+        f"a.player_id IN ({marks}) AND b.player_id IN ({marks})",
+        [*ids, *ids], season, stages, conn)
+
+
+def get_opponent_records(player_id, season=None, stages=None, conn=None):
+    """1 人の選手の、同卓したことのある全対戦相手との直対 (直対ランキングの元)。
+
+    列は get_head_to_head と同じ。player_id は常に指定した選手。
+    """
+    return _head_to_head("a.player_id = ?", [int(player_id)], season, stages, conn)
+
+
+# 局の内訳で数える項目。分母は親被りだけ親番の局数、ほかは局数。
+KYOKU_ITEMS = ["agari", "tsumo", "ron", "dealin", "hitsumo", "oya_kaburi"]
+# 相手との直接のやり取り。分母は直接の項目も同じく局数 / 親番の局数。
+KYOKU_DIRECT_ITEMS = ["ron_from", "dealin_to", "hitsumo_by", "oya_kaburi_by"]
+
+
+def get_kyoku_matchup(player_ids, season=None, stages=None, conn=None):
+    """選手ごとの局の内訳を、全体と相手同卓時に分けて数える。
+
+    返す DataFrame は 1 行 = (player_id, opponent_id)。opponent_id = 0 の行は
+    その選手の範囲内の全局 (自身の平均の分母・分子)。それ以外は、その相手と
+    同じ卓にいた局だけを数えたもの。
+
+    列:
+        kyoku, oya_kyoku                     局数, 自分が親の局数
+        agari, tsumo, ron                    自分の和了
+        dealin                               自分の放銃
+        hitsumo, oya_kaburi                  他家のツモ, そのうち自分が親
+        ron_from, dealin_to                  相手から和了 (ロン), 相手に放銃
+        hitsumo_by, oya_kaburi_by            相手のツモ, そのうち自分が親
+    直接の 4 列は opponent_id = 0 の行では 0。
+
+    Mリーグは頭ハネなので 1 局の和了は最大 1 件 (kyoku_agari)。
+    """
+    ids = [int(i) for i in player_ids]
+    cols = ["player_id", "opponent_id", "kyoku", "oya_kyoku",
+            *KYOKU_ITEMS, *KYOKU_DIRECT_ITEMS]
+    if not ids:
+        return pd.DataFrame(columns=cols)
+    marks = ",".join("?" * len(ids))
+    scope_sql, scope_params = _scope_filter(season, stages, "g")
+
+    own = conn is None
+    conn = conn or get_connection(readonly_local=True)
+    try:
+        df = pd.read_sql_query(f"""
+            SELECT r.kyoku_id, r.player_id, k.oya_player_id AS oya_id,
+                   a.winner_id, a.loser_id
+            FROM src.kyoku_player_result r
+            JOIN src.kyoku k ON k.id = r.kyoku_id
+            JOIN _game g     ON g.game_id = k.game_id
+            LEFT JOIN kyoku_agari a ON a.kyoku_id = r.kyoku_id
+            WHERE r.player_id IN ({marks}) {scope_sql}
+        """, conn, params=[*ids, *scope_params])
+    finally:
+        if own:
+            conn.close()
+
+    me = df["player_id"]
+    won = df["winner_id"].notna()
+    tsumo = won & df["loser_id"].isna()
+    df["is_oya"] = df["oya_id"] == me
+    df["agari"] = df["winner_id"] == me
+    df["tsumo"] = df["agari"] & tsumo
+    df["ron"] = df["agari"] & ~tsumo
+    df["dealin"] = df["loser_id"] == me
+    df["hitsumo"] = tsumo & ~df["agari"]
+    df["oya_kaburi"] = df["hitsumo"] & df["is_oya"]
+
+    def count(rows, opp):
+        out = {"kyoku": len(rows), "oya_kyoku": int(rows["is_oya"].sum())}
+        for item in KYOKU_ITEMS:
+            out[item] = int(rows[item].sum())
+        if opp:
+            by_opp = rows["winner_id"] == opp
+            out["ron_from"] = int((rows["agari"] & (rows["loser_id"] == opp)).sum())
+            out["dealin_to"] = int((rows["dealin"] & by_opp).sum())
+            out["hitsumo_by"] = int((rows["hitsumo"] & by_opp).sum())
+            out["oya_kaburi_by"] = int((rows["oya_kaburi"] & by_opp).sum())
+        else:
+            out.update({item: 0 for item in KYOKU_DIRECT_ITEMS})
+        return out
+
+    kyoku_sets = {p: set(df.loc[me == p, "kyoku_id"]) for p in ids}
+    records = []
+    for p in ids:
+        mine = df[me == p]
+        records.append({"player_id": p, "opponent_id": 0, **count(mine, 0)})
+        for q in ids:
+            if q == p:
+                continue
+            shared = mine[mine["kyoku_id"].isin(kyoku_sets[q])]
+            if len(shared):
+                records.append({"player_id": p, "opponent_id": q,
+                                **count(shared, q)})
+    return pd.DataFrame(records, columns=cols)
 
 
 def get_common_games(player_ids, season=None, stages=None, conn=None):
