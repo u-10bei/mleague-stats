@@ -148,13 +148,14 @@ def _setup_aggregates(con):
 def _has_baked_table(con, name):
     """src 側に、焼き込み済みの集計テーブルがあるか。
 
-    player_season_stage_stats は konoui 配布DB にも同名のビューがあるが、
-    そちらには player_id が無い。列の有無で見分ける。
+    konoui 配布DB には player_season_stage_stats のように集計と紛らわしい
+    名前のビューがあるので、ビューではなくテーブルであることで見分ける。
     """
-    cols = {row[1] for row in con.execute('PRAGMA src.table_info("{}")'.format(name))}
-    if not cols:
-        return False
-    return "player_id" in cols
+    row = con.execute(
+        "SELECT 1 FROM src.sqlite_master WHERE type = 'table' AND name = ?",
+        (name,),
+    ).fetchone()
+    return row is not None
 
 
 def check():

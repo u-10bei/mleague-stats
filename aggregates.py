@@ -182,6 +182,18 @@ WHERE ts.is_actor = 1 OR e.type = 'ryukyoku'
 GROUP BY 1, 2, 3
 """
 
+# 局ごとの和了者と放銃者。対戦スコアの「局の内訳」(誰が誰から和了ったか) の材料。
+#
+#   Mリーグは頭ハネなので 1 局に和了は最大 1 件。loser_id が NULL ならツモ。
+#   agari_event 本体は 20K 行でも列が多いので、要る 3 列だけを持つ。
+KYOKU_AGARI = """
+SELECT e.kyoku_id        AS kyoku_id,
+       a.actor_player_id AS winner_id,
+       a.target_player_id AS loser_id
+FROM src.agari_event a
+JOIN src.event e ON e.id = a.event_id
+"""
+
 # (テーブル名, SELECT, 索引を張る列)
 AGGREGATES = [
     ("player_season_stage_base",    PLAYER_BASE, "player_id, season_start_year"),
@@ -189,4 +201,5 @@ AGGREGATES = [
     ("player_season_stage_tenpai",  TENPAI,      "player_id, season_start_year"),
     ("player_season_stage_agari",   AGARI,       "player_id, season_start_year"),
     ("yakuman_event",               YAKUMAN,     "player_id, season_start_year"),
+    ("kyoku_agari",                 KYOKU_AGARI, "kyoku_id"),
 ]
